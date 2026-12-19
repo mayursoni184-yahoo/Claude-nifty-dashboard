@@ -1,0 +1,48 @@
+# GitHub Actions workflow for the US Quality Picks dashboard -- free, runs on GitHub's servers.
+#
+# Put this file at  .github/workflows/refresh-us-data.yml  in your repo (the same repo as the India dashboard is fine),
+# together with fetch_us_data.py and us-picks-dashboard.html. Enable GitHub Pages as before; then
+#   https://YOUR_USERNAME.github.io/REPO_NAME/us-picks-dashboard.html
+# loads us_data.json automatically. Run it once by hand first: Actions tab -> "Refresh US data" -> Run workflow.
+#
+# Notes
+#  * The full S&P 500 fetch (with fundamentals) takes roughly 30-40 minutes.
+#  * Yahoo sometimes throttles GitHub's shared IP addresses, so look through the first run's log for
+#    "FAILED" / "failed" lines. The script records why each ticker failed.
+#  * GitHub's scheduler is not exact to the minute.
+#  * us_data.json is roughly 35-45 MB for 500 stocks x 5 years (GitHub's hard limit is 100 MB per file).
+
+name: Refresh US data
+
+on:
+  schedule:
+    - cron: '30 21 * * 1-5'      # 21:30 UTC = 5:30pm New York in summer / 4:30pm in winter, after the US close
+  workflow_dispatch: {}          # lets you click "Run workflow" manually
+
+permissions:
+  contents: write
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install yfinance pandas
+
+      - name: Fetch latest US data
+        run: python fetch_us_data.py
+
+      - name: Commit updated data file
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add us_data.json
+          git diff --staged --quiet || git commit -m "Auto-refresh us_data.json"
+          git push

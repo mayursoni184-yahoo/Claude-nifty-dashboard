@@ -37,7 +37,7 @@ jobs:
         run: pip install yfinance pandas
 
       - name: Fetch latest US data
-        run: python fetch_us_data.py
+        run: python fetch_us_data.py --limit 25
 
       - name: Commit updated data file
         run: |

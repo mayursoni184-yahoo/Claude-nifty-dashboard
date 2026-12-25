@@ -169,11 +169,11 @@
 
   <div class="panel">
     <h2>1. Load data</h2>
-    <p class="msg" style="margin-top:-4px;">Run <code>fetch_us_data.py</code> (about 30&ndash;40 minutes for the full S&amp;P 500; add <code>--limit 25</code> for a 2-minute trial) to create <code>us_data.json</code>. Open this page through <code>run_daily.py --app us</code> or GitHub Pages and it loads automatically; otherwise load the file below.</p>
+    <p class="msg" style="margin-top:-4px;line-height:1.6;">Two data files: <code>us_data.json</code> (prices; works anywhere) and <code>us_fundamentals.json</code> (market caps and quality inputs; Yahoo often blocks this part from cloud servers, so refresh it from your own computer with <code>python fetch_us_data.py --fundamentals-only</code>). Open this page through <code>run_daily.py --app us</code> or GitHub Pages and both load automatically; otherwise choose both files below.</p>
     <div class="load-row">
       <button id="refreshBtn">🔄 Refresh data now</button>
-      <button class="secondary" id="loadFileBtn">Load data file manually</button>
-      <input type="file" id="fileInput" accept="application/json" style="display:none;">
+      <button class="secondary" id="loadFileBtn">Load data file(s) manually</button>
+      <input type="file" id="fileInput" accept="application/json" multiple style="display:none;">
       <span id="fileStatus" class="msg"></span>
     </div>
     <div class="progress-wrap" id="progressWrap"><div class="progress-bar"><div class="progress-fill" id="progressFill"></div></div><div class="progress-label" id="progressLabel"></div></div>
@@ -960,14 +960,53 @@
     });
   }
 
+  let fundData = null;     // the optional us_fundamentals.json payload
+  const readFile = f => new Promise((res,rej)=>{ const rd = new FileReader(); rd.onload = ev=>res(ev.target.result); rd.onerror = rej; rd.readAsText(f); });
+  function applyFundamentals(){
+    if (!fundData || !fundData.data) return 0; let n = 0;
+    Object.keys(rawData).forEach(sym=>{
+      if (sym.startsWith('_')) return; const f = fundData.data[sym]; if (!f) return; const d = rawData[sym];
+      d.name = f.name || d.name; d.gicsSector = f.gicsSector || d.gicsSector; d.exchange = f.exchange || d.exchange;
+      d.fundamentals = f.fundamentals || {}; d.events = f.events || {};
+      let mc = f.marketCapB;   // scale the snapshot by the price move since it was taken (but not across splits)
+      if (isNum(mc) && isNum(f.mcapPrice) && f.mcapPrice>0){ const r = d.close[d.close.length-1]/f.mcapPrice; if (r>0.6 && r<1.6) mc = mc*r; }
+      d.marketCapB = mc; n++;
+    });
+    return n;
+  }
+  function fundAgeDays(){ if (!fundData || !fundData.generated) return null; const t = Date.parse(fundData.generated.replace(' ','T')); return isNaN(t) ? null : (Date.now()-t)/86400000; }
+  function updateStamp(){
+    let t = generatedStamp ? 'Prices fetched: '+generatedStamp : '';
+    if (fundData && fundData.generated){ const a = fundAgeDays(); t += ' · Fundamentals fetched: '+fundData.generated+(a!=null && a>45 ? ' (⚠ over 45 days old)' : ''); }
+    $('dataStamp').textContent = t;
+  }
+  function hasFundamentals(){ return Object.keys(universe).some(s=>isNum(universe[s].marketCapB)); }
+  function fundDiag(){
+    return `<div class="empty" style="padding-bottom:6px;">No stocks can be ranked yet: this data has prices for ${Object.keys(universe).length} stocks but <strong>no fundamentals</strong> (market cap, margins, returns, debt…).</div>
+      <div class="msg" style="line-height:1.8;max-width:860px;margin:0 auto;"><strong style="color:var(--saffron);">Why:</strong> Yahoo refuses fundamentals requests from many cloud servers (the GitHub log shows <code>HTTP 401 … Invalid Crumb</code> and <code>mcap=n/a</code>). Prices still work, so only this part is missing.<br>
+      <strong style="color:var(--ink);">Fix (about 10 minutes; repeat roughly monthly, or after earnings season):</strong><br>
+      1. On your own computer: <code>pip install -U yfinance pandas</code>, then <code>python fetch_us_data.py --fundamentals-only</code> (5–8 minutes). It creates a small file, <code>us_fundamentals.json</code>.<br>
+      2. Put it next to this page — on GitHub: <em>Add file → Upload files</em> — or use "Load data file(s) manually" and select <em>both</em> <code>us_data.json</code> and <code>us_fundamentals.json</code>.<br>
+      3. Reload this page.</div>`;
+  }
+
   async function processLoadedJSON(text, label){
     try{
-      const parsed = JSON.parse(text), src = parsed.data || parsed;
+      const parsed = JSON.parse(text);
+      if (parsed.kind==='us_fundamentals'){
+        fundData = parsed; const nf = Object.keys(parsed.data||{}).length;
+        if (!Object.keys(rawData).length){ $('fileStatus').textContent = `Fundamentals loaded for ${nf} stocks — now load the prices file (us_data.json).`; return true; }
+        const n = applyFundamentals(); scoredCache = null; btCache = null;
+        $('fileStatus').textContent = `Fundamentals applied to ${n} stocks${label?` (${label})`:''}.`;
+        updateStamp(); populateSelectors(); renderAll(); return true;
+      }
+      const src = parsed.data || parsed;
       generatedStamp = parsed.generated || ''; contextStatus = parsed.context_status || null;
       rawData = {};
       Object.keys(src).forEach(k=>{ const d = src[k];
         rawData[k] = {dates:d.dates.map(s=>new Date(s)), open:d.open, high:d.high, low:d.low, close:d.close, volume:d.volume||d.close.map(()=>0),
           marketCapB:d.marketCapB, name:d.name||k, gicsSector:d.gicsSector||null, exchange:d.exchange||'', fundamentals:d.fundamentals||{}, events:d.events||{}}; });
+      if (fundData) applyFundamentals();
       $('mainContent').style.display = 'block';
       universe = {};
       Object.keys(rawData).forEach(k=>{ if (!k.startsWith('_') && rawData[k].close.length>=260) universe[k] = rawData[k]; });
@@ -981,10 +1020,10 @@
       scoredCache = null;
       const nStocks = Object.keys(universe).length, skipped = Object.keys(rawData).filter(k=>!k.startsWith('_')).length - nStocks;
       $('fileStatus').textContent = `Loaded ${nStocks} stocks${skipped?` (${skipped} skipped: under ~1 year of history)`:''}${label?` (${label})`:''}.`;
-      $('dataStamp').textContent = generatedStamp ? 'Data fetched: '+generatedStamp : '';
+      updateStamp();
       renderContext(); populateSelectors();
       // auto-track once per data load, using the user's standing settings (tweaking a slider afterwards must not add entries)
-      let autoN = 0; if (autoTrack && nStocks) autoN = trackEntries(computeScores().top);
+      let autoN = 0; if (autoTrack && nStocks && hasFundamentals()) autoN = trackEntries(computeScores().top);
       renderAll();
       $('picksMsg').innerHTML = autoN ? `Auto-tracked ${autoN} new pick${autoN===1?'':'s'} — see the Pick tracker tab.` : '';
       return true;
@@ -1072,11 +1111,16 @@
   function renderPicks(){
     const wrap = $('picksWrap');
     if (!Object.keys(universe).length){ wrap.innerHTML = '<div class="empty">Load data to see the top 15 picks.</div>'; return; }
+    if (!hasFundamentals()){ wrap.innerHTML = fundDiag(); return; }
     const {rows, top, ranked} = computeScores();
     const failQ = rows.filter(r=>r.q.score==null || r.q.score<settings.minQuality).length, failT = settings.uptrendOnly ? rows.filter(r=>!r.m.above200).length : 0, failL = rows.filter(r=>(r.m.liqM||0)<settings.minLiq).length;
     currentPicks = {}; top.forEach(r=>currentPicks[r.sym]=r);
     const avg = f=>{ const v = top.map(f).filter(isNum); return v.length ? v.reduce((a,b)=>a+b,0)/v.length : null; };
-    wrap.innerHTML = `
+    const noQ = rows.filter(r=>r.q.score==null).length, age = fundAgeDays();
+    const totalU = Object.keys(universe).length, noMcap = Object.keys(universe).filter(s=>!isNum(universe[s].marketCapB)).length;
+    const banner = (noMcap>totalU*0.3 ? `<div class="msg" style="color:var(--saffron);margin-bottom:8px;line-height:1.6;">⚠ ${noMcap} of ${totalU} stocks in the price file have no entry in the fundamentals file, so they can't be ranked. Refresh it with <code>python fetch_us_data.py --fundamentals-only</code> from your own computer.</div>` : '') + (noQ>rows.length*0.3 ? `<div class="msg" style="color:var(--saffron);margin-bottom:8px;line-height:1.6;">⚠ ${noQ} of ${rows.length} stocks have too little fundamental data to be quality-scored, so they can't be picked. Refresh with <code>python fetch_us_data.py --fundamentals-only</code> from your own computer.</div>` : '')
+      + (age!=null && age>45 ? `<div class="msg" style="color:var(--saffron);margin-bottom:8px;">⚠ Fundamentals are ${age.toFixed(0)} days old — quality scores may be out of date. Refresh them with <code>python fetch_us_data.py --fundamentals-only</code>.</div>` : '');
+    wrap.innerHTML = banner + `
       <p class="msg" style="line-height:1.6;">${rows.length} stocks at or above ${fmtMcap(settings.minMcap)} market cap. ${ranked.length} pass every gate (quality ≥ ${settings.minQuality}, liquidity ≥ $${settings.minLiq}M/day${settings.uptrendOnly?', above the 200-day average':''}, no fresh bearish breakout); the top ${top.length} are shown, at most ${settings.maxPerSector} per sector.
       (Excluded by quality: ${failQ}${settings.uptrendOnly?`; by trend: ${failT}`:''}; by liquidity: ${failL} — a stock can fail several.)
       Score = quality 30% + technical (trend, momentum, strength vs SPY, entry point) 45% + setup 10% + analyst/valuation 15%. A shortlist to research — not a recommendation.</p>
@@ -1142,6 +1186,7 @@
   function renderScreener(){
     const wrap = $('scrWrap'), pager = $('scrPager');
     if (!Object.keys(universe).length){ wrap.innerHTML = '<div class="empty">Load data first.</div>'; pager.innerHTML=''; return; }
+    if (!hasFundamentals()){ wrap.innerHTML = fundDiag(); pager.innerHTML=''; return; }
     const rows = screenerRows(), size = parseInt($('scrPageSize').value,10)||50;
     if (!rows.length){ wrap.innerHTML = '<div class="empty">No stocks match these filters.</div>'; pager.innerHTML=''; return; }
     scrTotalPages = Math.max(1, Math.ceil(rows.length/size)); scrPage = Math.min(Math.max(1,scrPage), scrTotalPages);
@@ -1279,6 +1324,7 @@
   function renderBacktest(){
     const wrap = $('btWrap');
     if (!Object.keys(universe).length){ wrap.innerHTML = '<div class="empty">Load data first.</div>'; return; }
+    if (!hasFundamentals()){ wrap.innerHTML = fundDiag(); return; }
     const key = [settings.btTopN, settings.btCostBps, settings.minMcap, settings.maxPerSector].join('|');
     if (!btCache || btCache.key!==key) btCache = {key, res: runBacktest(settings.btTopN, settings.btCostBps)};
     const r = btCache.res;
@@ -1451,18 +1497,25 @@
   $('watchWrap').addEventListener('click', e=>{ const un = closestIn(e,'[data-unwatch]'); if (un){ toggleWatch(un.dataset.unwatch); return; } const op = closestIn(e,'[data-open]'); if (op) openStock(op.dataset.open); });
   // loading
   $('loadFileBtn').addEventListener('click', ()=>$('fileInput').click());
-  $('fileInput').addEventListener('change', e=>{ const f = e.target.files[0]; if (!f) return; const rd = new FileReader(); setProgress(true,'Parsing file…',0); rd.onload = async ev=>{ await processLoadedJSON(ev.target.result, 'manual upload'); }; rd.readAsText(f); });
+  $('fileInput').addEventListener('change', async e=>{
+    const files = Array.from(e.target.files||[]); if (!files.length) return; setProgress(true,'Reading file'+(files.length>1?'s':'')+'…',0);
+    try{ for (const f of files) await processLoadedJSON(await readFile(f), 'manual upload'); }catch(err){ $('fileStatus').textContent = 'Could not read the file: '+(err&&err.message||err); }
+    setProgress(false); });
   $('refreshBtn').addEventListener('click', async ()=>{
     const btn = $('refreshBtn'), st = $('fileStatus'), orig = btn.textContent; btn.disabled = true; btn.textContent = '⏳ Refreshing… (can take 30+ minutes; see the terminal)'; st.textContent = '';
     try{ const resp = await fetch('/refresh', {method:'POST'}); if (!resp.ok) throw new Error('status '+resp.status); const out = await resp.json();
       if (!out.ok){ st.textContent = 'The fetch script reported an error — check the terminal window.'; }
-      else { const txt = await (await fetch('us_data.json?_='+Date.now())).text(); await processLoadedJSON(txt, 'refreshed just now'); } }
+      else { await loadFromServer('?_='+Date.now(), 'refreshed just now'); } }
     catch(err){ st.textContent = 'Could not reach the local refresh server — this button only works when the page was opened via run_daily.py.'; }
     btn.textContent = orig; btn.disabled = false; });
-  window.addEventListener('DOMContentLoaded', ()=>{
-    syncSettingsInputs();
-    fetch('us_data.json').then(r=>r.ok?r.text():Promise.reject()).then(t=>processLoadedJSON(t,'auto-loaded')).catch(()=>{});
-  });
+  const fetchText = async name=>{ try{ const r = await fetch(name); return r.ok ? await r.text() : null; }catch(e){ return null; } };
+  async function loadFromServer(qs, label){      // fundamentals first (stored), then prices (merged and rendered)
+    const [pt, ft] = await Promise.all([fetchText('us_data.json'+(qs||'')), fetchText('us_fundamentals.json'+(qs||''))]);
+    if (ft) await processLoadedJSON(ft, label);
+    if (pt) await processLoadedJSON(pt, label);
+    return !!pt;
+  }
+  window.addEventListener('DOMContentLoaded', ()=>{ syncSettingsInputs(); loadFromServer('', 'auto-loaded'); });
 })();
 
 </script>

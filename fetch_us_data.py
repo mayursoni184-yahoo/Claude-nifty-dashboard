@@ -1,27 +1,33 @@
 """
 fetch_us_data.py
 -----------------
-Run locally (needs internet):  pip install yfinance pandas
+Needs:  pip install -U yfinance pandas        (update yfinance - older versions break more often)
 
-    python fetch_us_data.py                      # S&P 500 (list downloaded from Wikipedia), ~30-40 min
-    python fetch_us_data.py --limit 25           # quick trial: first 25 stocks only (~2 min)
-    python fetch_us_data.py --csv my_list.csv    # your own list (needs a Symbol column; Name / Sector optional)
-    python fetch_us_data.py --symbols AAPL,MSFT  # explicit list
+TWO OUTPUT FILES, because Yahoo treats the two kinds of data very differently:
+  us_data.json          5 years of daily prices + volume for each stock, plus SPY and ^VIX.
+                        Works everywhere, including GitHub's servers. (~35-45 MB for the full S&P 500)
+  us_fundamentals.json  market cap, margins, returns, debt, growth, analyst targets, earnings dates.
+                        Small (<1 MB). Yahoo often refuses these requests from cloud servers
+                        ("HTTP 401 Invalid Crumb"), so refresh it from YOUR OWN computer.
 
-Writes us_data.json for us-picks-dashboard.html: 5 years of daily prices + volume, market cap, the
-fundamentals used for the quality score, analyst targets, upcoming earnings dates, and two context
-series (SPY = the benchmark, ^VIX = volatility). Context series are fetched FIRST, with extra retries,
-and each ticker's success/failure is recorded in the file so the dashboard can say what went wrong.
+COMMANDS
+    python fetch_us_data.py                          everything (prices + fundamentals); ~30-40 min
+    python fetch_us_data.py --limit 25               quick trial on the first 25 stocks
+    python fetch_us_data.py --fundamentals-only      only fundamentals, ~5-8 min  <- run this on your PC, then
+                                                     upload us_fundamentals.json next to the dashboard
+    python fetch_us_data.py --prices-only            only prices (fast; what the GitHub job uses)
+    python fetch_us_data.py --fundamentals-only --if-older-than-days 7     skip if the file is already fresh
+    python fetch_us_data.py --csv my_list.csv        your own list (Symbol column; Name, Sector optional)
+    python fetch_us_data.py --symbols AAPL,MSFT      explicit list
+
+If Yahoo refuses the fundamentals requests the script says so after a handful of tries, stops asking, keeps
+any existing us_fundamentals.json untouched, and tells you what to do. Stocks whose fundamentals fail
+individually reuse their previous values (marked stale) rather than disappearing.
 
 NOTES
-  * Prices are split- and dividend-adjusted (Yahoo "auto adjust"), so stock returns are total returns;
-    that is why SPY (also total return) is the benchmark rather than the ^GSPC index.
-  * Yahoo's fundamentals are a CURRENT snapshot. The dashboard's backtest therefore cannot use them
-    (it would be looking into the future) and says so.
+  * Prices are split- and dividend-adjusted, so returns are total returns; SPY (also total return) is the benchmark.
+  * Fundamentals are a CURRENT snapshot, so the dashboard's backtest cannot use them (look-ahead) and says so.
   * If the Wikipedia download is blocked, a built-in list of ~120 large US companies is used instead.
-
-SCHEDULING (optional): run this once per day after the US close (about 4:30pm New York time) so the
-dashboard is fresh when you open it. See refresh-us-data.yml for a free GitHub Actions version.
 """
 import argparse
 import csv
@@ -203,38 +209,76 @@ def fetch_prices(yf, ticker, period, retries=3, retry_empty=False):
             time.sleep(2 * (attempt + 1))
     return None, t
 
-
 FUND_KEYS = ["trailingPE", "forwardPE", "priceToBook", "pegRatio", "returnOnEquity", "returnOnAssets", "profitMargins",
              "operatingMargins", "grossMargins", "debtToEquity", "currentRatio", "revenueGrowth", "earningsGrowth",
              "freeCashflow", "operatingCashflow", "totalRevenue", "totalCash", "totalDebt", "beta",
              "targetMeanPrice", "recommendationMean", "numberOfAnalystOpinions"]
 
+INFO = {"ok": 0, "fail": 0, "blocked": False, "last_error": ""}
+ABORT_AFTER = 12     # this many fundamentals requests in a row with zero successes => Yahoo is refusing us
 
-def fetch_stock(yf, sym, name, gics, period):
-    res, t = fetch_prices(yf, sym, period)
-    if not res:
-        return None
-    info = {}
+
+def fetch_fundamentals(t, sym, last_price=None):
+    """-> fundamentals record, or None. Never raises. Stops trying once Yahoo is clearly refusing."""
+    info, err = {}, ""
+    for attempt in range(0 if INFO["blocked"] else 2):
+        try:
+            info = t.get_info() or {}
+            if info and (info.get("marketCap") or info.get("returnOnEquity") is not None or info.get("longName")):
+                break
+            err, info = "Yahoo returned an empty record", {}
+        except Exception as e:
+            err, info = str(e)[:140], {}
+        time.sleep(1.5)
+    if info:
+        INFO["ok"] += 1
+        mc = info.get("marketCap")
+        px = info.get("currentPrice") or info.get("regularMarketPrice") or info.get("previousClose") or last_price
+        fund = {k: info.get(k) for k in FUND_KEYS}
+        fund["sector"], fund["industry"] = info.get("sector"), info.get("industry")
+        return {
+            "name": info.get("longName") or info.get("shortName"),
+            "marketCapB": round(mc / 1e9, 2) if mc else None,
+            "mcapPrice": round(float(px), 2) if px else None,
+            "exchange": info.get("fullExchangeName") or info.get("exchange"),
+            "fundamentals": fund,
+            "events": {
+                "earnings": sorted({d for d in (_iso(info.get("earningsTimestamp")), _iso(info.get("earningsTimestampStart")),
+                                                _iso(info.get("earningsTimestampEnd"))) if d}),
+                "exDividend": _iso(info.get("exDividendDate")),
+            },
+        }
+    if not INFO["blocked"]:
+        INFO["fail"] += 1
+        INFO["last_error"] = err or INFO["last_error"]
+    # partial fallback: market cap alone (a different Yahoo endpoint that usually needs no crumb)
+    rec = None
     try:
-        info = t.get_info() or {}
+        fi = t.fast_info
+        mc, px = getattr(fi, "market_cap", None), getattr(fi, "last_price", None)
+        if mc:
+            rec = {"name": None, "marketCapB": round(float(mc) / 1e9, 2), "mcapPrice": round(float(px), 2) if px else last_price,
+                   "exchange": None, "fundamentals": {}, "events": {}, "partial": True}
     except Exception:
         pass
-    mc = info.get("marketCap")
-    fund = {k: info.get(k) for k in FUND_KEYS}
-    fund["sector"], fund["industry"] = info.get("sector"), info.get("industry")
-    res.update({
-        "name": info.get("longName") or info.get("shortName") or name or sym,
-        "marketCapB": round(mc / 1e9, 2) if mc else None,
-        "gicsSector": gics or None,
-        "exchange": info.get("fullExchangeName") or info.get("exchange"),
-        "fundamentals": fund,
-        "events": {
-            "earnings": sorted({d for d in (_iso(info.get("earningsTimestamp")), _iso(info.get("earningsTimestampStart")),
-                                            _iso(info.get("earningsTimestampEnd"))) if d}),
-            "exDividend": _iso(info.get("exDividendDate")),
-        },
-    })
-    return res
+    if INFO["ok"] == 0 and INFO["fail"] >= ABORT_AFTER and not INFO["blocked"]:
+        INFO["blocked"] = True
+        print("\n" + "!" * 78)
+        print(f"Yahoo is refusing the fundamentals requests ({INFO['last_error'] or 'no data'}).")
+        print("This is common on cloud servers (e.g. GitHub Actions) and sometimes on shared networks.")
+        print("The script will stop asking and carry on with prices only. To get fundamentals:")
+        print("  * run  python fetch_us_data.py --fundamentals-only  on your own computer, and")
+        print("  * make sure yfinance is current:  pip install -U yfinance")
+        print("!" * 78 + "\n")
+    return rec
+
+
+def fetch_stock_prices(yf, sym, name, gics, period):
+    res, t = fetch_prices(yf, sym, period)
+    if not res:
+        return None, t
+    res["name"], res["gicsSector"] = name or None, gics or None
+    return res, t
 
 
 CONTEXT = [("_SPY", "SPY", "S&P 500 ETF (benchmark, total return)"), ("_VIX", "^VIX", "volatility index")]
@@ -256,47 +300,136 @@ def fetch_context(yf, period):
     return data, status
 
 
+def load_json(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def age_days(generated):
+    try:
+        return (datetime.now() - datetime.strptime(generated, "%Y-%m-%d %H:%M:%S")).total_seconds() / 86400
+    except Exception:
+        return None
+
+
+def write_fundamentals(path, new, old, universe_syms):
+    """merge new records over old ones (failed stocks keep their previous values, marked stale)."""
+    out, reused = {}, 0
+    for sym in universe_syms:
+        if sym in new and new[sym].get("partial") and sym in old and not old[sym].get("partial"):
+            rec = dict(old[sym]); rec["marketCapB"] = new[sym].get("marketCapB") or rec.get("marketCapB")
+            rec["mcapPrice"] = new[sym].get("mcapPrice") or rec.get("mcapPrice"); rec["stale"] = True; out[sym] = rec; reused += 1
+        elif sym in new:
+            out[sym] = new[sym]
+        elif sym in old:
+            rec = dict(old[sym]); rec["stale"] = True; out[sym] = rec; reused += 1
+    ok = len([k for k in out if not out[k].get("stale") and not out[k].get("partial")])
+    partial = len([k for k in out if out[k].get("partial")])
+    with open(path, "w") as f:
+        json.dump({"kind": "us_fundamentals", "generated": time.strftime("%Y-%m-%d %H:%M:%S"), "data": out,
+                   "stats": {"fresh": ok, "reused": reused, "marketCapOnly": partial, "total": len(universe_syms)}}, f)
+    return ok, reused, partial
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--symbols", help="comma separated tickers")
     ap.add_argument("--csv", help="CSV with a Symbol column (Name, Sector optional)")
     ap.add_argument("--limit", type=int, help="only the first N stocks (quick trial)")
-    ap.add_argument("--out", default="us_data.json")
+    ap.add_argument("--out", default="us_data.json", help="prices file")
+    ap.add_argument("--fund-out", default="us_fundamentals.json", help="fundamentals file")
     ap.add_argument("--period", default="5y")
+    ap.add_argument("--prices-only", action="store_true", help="skip fundamentals (fast; works on cloud servers)")
+    ap.add_argument("--fundamentals-only", action="store_true", help="only fundamentals (~5-8 min); run on your own computer")
+    ap.add_argument("--if-older-than-days", type=float, help="with --fundamentals-only: do nothing if the file is newer than this")
     args = ap.parse_args()
     try:
         import yfinance as yf
     except ImportError:
-        print("Missing dependency. Run: pip install yfinance pandas")
+        print("Missing dependency. Run: pip install -U yfinance pandas")
         sys.exit(1)
+    if args.prices_only and args.fundamentals_only:
+        print("Choose either --prices-only or --fundamentals-only (or neither for both).")
+        sys.exit(1)
+
+    old_f = load_json(args.fund_out) or {}
+    if args.fundamentals_only and args.if_older_than_days is not None and old_f.get("generated"):
+        a = age_days(old_f["generated"])
+        if a is not None and a < args.if_older_than_days:
+            print(f"{args.fund_out} is only {a:.1f} days old (limit {args.if_older_than_days}); nothing to do.")
+            return
 
     universe = get_universe(args)
     if args.limit:
         universe = universe[:args.limit]
+    syms = [u[0] for u in universe]
+    old_recs = old_f.get("data", {})
+
+    # ---------------- fundamentals only ----------------
+    if args.fundamentals_only:
+        print(f"Fetching fundamentals for {len(universe)} stocks (no prices) ...")
+        new = {}
+        for i, (sym, name, gics) in enumerate(universe, 1):
+            if INFO["blocked"]:
+                break
+            print(f"[{i}/{len(universe)}] {sym} ...", end=" ", flush=True)
+            rec = fetch_fundamentals(yf.Ticker(sym), sym)
+            if rec:
+                rec["gicsSector"] = gics or None; rec["name"] = rec.get("name") or name or sym
+                new[sym] = rec; print("ok" if not rec.get("partial") else "market cap only")
+            else:
+                print("failed")
+            time.sleep(0.25)
+        if INFO["blocked"] or INFO["ok"] == 0:
+            print(f"\nNo fundamentals could be fetched, so {args.fund_out} was NOT changed.")
+            sys.exit(2)
+        ok, reused, partial = write_fundamentals(args.fund_out, new, old_recs, syms)
+        print(f"\nSaved {args.fund_out}: {ok} fresh, {reused} reused from the previous file{f', {partial} market-cap-only' if partial else ''}, {len(syms)-ok-reused-partial} missing.")
+        print("Put it next to us-picks-dashboard.html (on GitHub: Add file -> Upload files).")
+        return
+
+    # ---------------- prices (+ fundamentals unless --prices-only) ----------------
     data, status = fetch_context(yf, args.period)
-    print(f"Fetching {len(universe)} stocks at period={args.period} (includes fundamentals, so this is slow) ...")
-    failed = []
+    print(f"Fetching {len(universe)} stocks at period={args.period}"
+          f"{'' if args.prices_only else ' (with fundamentals, so this is slow)'} ...")
+    failed, new = [], {}
     for i, (sym, name, gics) in enumerate(universe, 1):
         print(f"[{i}/{len(universe)}] {sym} ...", end=" ", flush=True)
-        res = fetch_stock(yf, sym, name, gics, args.period)
-        if res:
-            data[sym] = res
-            mc = res.get("marketCapB")
-            print(f"ok ({len(res['dates'])} sessions, mcap={'$'+format(mc, ',.1f')+'B' if mc else 'n/a'})")
-        else:
-            failed.append(sym)
-            print("failed")
+        res, t = fetch_stock_prices(yf, sym, name, gics, args.period)
+        if not res:
+            failed.append(sym); print("failed"); time.sleep(0.3); continue
+        data[sym] = res
+        note = ""
+        if not args.prices_only:
+            rec = fetch_fundamentals(t, sym, res["close"][-1])
+            if rec:
+                rec["gicsSector"] = gics or None; rec["name"] = rec.get("name") or name or sym; new[sym] = rec
+                mc = rec.get("marketCapB"); note = f", mcap={'$'+format(mc, ',.1f')+'B' if mc else 'n/a'}"
+            else:
+                note = ", fundamentals unavailable"
+        print(f"ok ({len(res['dates'])} sessions{note})")
         time.sleep(0.3)
 
     with open(args.out, "w") as f:
-        json.dump({"generated": time.strftime("%Y-%m-%d %H:%M:%S"), "data": data, "context_status": status}, f)
+        json.dump({"kind": "us_prices", "generated": time.strftime("%Y-%m-%d %H:%M:%S"), "data": data, "context_status": status}, f)
     n_stocks = len([k for k in data if not k.startswith("_")])
     print(f"\nSaved {n_stocks}/{len(universe)} stocks (+ {len(data) - n_stocks} context series) to {args.out}")
     if failed:
-        print(f"Failed ({len(failed)}): {', '.join(failed)}")
+        print(f"Price fetch failed ({len(failed)}): {', '.join(failed)}")
     bad = [v["ticker"] for v in status.values() if not v["ok"]]
     if bad:
         print("Context series that FAILED (the dashboard will be limited): " + ", ".join(bad) + " -- re-run in a few minutes.")
+    if not args.prices_only:
+        if new or INFO["ok"]:
+            ok, reused, partial = write_fundamentals(args.fund_out, new, old_recs, [s for s in syms if s in data])
+            print(f"Saved {args.fund_out}: {ok} fresh, {reused} reused from the previous file{f', {partial} market-cap-only (no quality data)' if partial else ''}.")
+        else:
+            print(f"\nNo fundamentals were fetched, so {args.fund_out} was left as it was"
+                  f"{' (none exists yet)' if not old_recs else ''}. Without it the dashboard shows prices only:")
+            print("  run  python fetch_us_data.py --fundamentals-only  from your own computer.")
     print("Now open us-picks-dashboard.html (serve it from the same folder, or use 'Load data file').")
 
 
